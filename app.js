@@ -155,11 +155,54 @@ function newID() {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
+/* who saves: the name typed in the settings, plus what the user does not
+ * type — the kind of device (from the browser) and an ID made once on it */
+function deviceId() {
+  let d = store.get("deviceId", "");
+  if (!d) { d = newID().replace(/-/g, ""); store.set("deviceId", d); }
+  return d;
+}
+function deviceName() {
+  const ua = navigator.userAgent;
+  const dev = /iPad/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1) ? "iPad"
+    : /iPhone/.test(ua) ? "iPhone" : /Android/.test(ua) ? "Android" : /Windows/.test(ua) ? "Windows" : /Mac/.test(ua) ? "Mac" : "пристрій";
+  const br = /SamsungBrowser/.test(ua) ? "Samsung Internet" : /Edg\//.test(ua) ? "Edge" : /(CriOS|Chrome)\//.test(ua) ? "Chrome"
+    : /(FxiOS|Firefox)\//.test(ua) ? "Firefox" : /Safari\//.test(ua) ? "Safari" : "браузер";
+  return dev + " · " + br;
+}
+function who() { return { by: cfg().name || "Телефон", pc: deviceName(), dev: deviceId() }; }
+function whoLabel(w) { return `${w.by} (${w.pc}, #${w.dev.slice(0, 8)})`; }
+
+// journalNote records in the shared journal who changed a song and when.
+// Best effort: the song is already saved, so failures are ignored.
+async function journalNote(name, id, what) {
+  const path = "journal/changes.json";
+  for (let attempt = 0; attempt < 4; attempt++) {
+    let j = { format: 1, songs: {}, files: {} }, sha;
+    try {
+      const f = await gh("/contents/" + ghPath(path));
+      sha = f.sha;
+      const bin = atob((f.content || "").replace(/\s/g, ""));
+      j = JSON.parse(new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0))));
+      j.songs = j.songs || {}; j.files = j.files || {};
+    } catch (e) {
+      if (e.status !== 404) return;
+    }
+    j.songs[name + ".vbm/" + id] = { ...who(), at: new Date().toISOString(), what };
+    try {
+      await gh("/contents/" + ghPath(path), { method: "PUT", body: { message: `${whoLabel(who())}: журнал`, content: b64(JSON.stringify(j, null, 1) + "\n"), ...(sha ? { sha } : {}) } });
+      return;
+    } catch (e) {
+      if (e.status !== 409 && e.status !== 422) return;
+    }
+  }
+}
+
 // saveSong applies one change to the server copy, retrying if someone else
 // saved the songbook meanwhile. base is songKey() of the song as opened.
 async function saveSong(name, song, base, del = false) {
   const path = "songbooks/" + name + ".json";
-  const host = cfg().name || "Телефон";
+  const host = whoLabel(who());
   for (let attempt = 0; attempt < 5; attempt++) {
     const { book, sha } = await loadBook(name, true);
     if (book.format > 1) throw new Error("Цей пісенник записано новішою версією. Оновіть сторінку.");
@@ -189,6 +232,7 @@ async function saveSong(name, song, base, del = false) {
         body: { message: `${host}: ${name}: ${verb} — ${song.title}`, content: b64(text), sha },
       });
       await cachePut(path, JSON.stringify({ sha: await blobSHA(text), text }));
+      journalNote(name, song.id, { "нова пісня": "додано", "видалено": "видалено" }[verb] || "змінено");
       return song;
     } catch (e) {
       if (e.status === 409 || e.status === 422) continue; // changed meanwhile: merge again
