@@ -182,3 +182,17 @@ input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 3px
   .empty.pick { padding-top: 120px; }
   .toast { bottom: 24px; }
 }
+
+/* no token yet: everything but the settings is inactive */
+.no-token .tabs a:not([data-tab="settings"]), .no-token .side-nav a:not([data-tab="settings"]), .no-token .side-books { opacity: .35; pointer-events: none; filter: grayscale(1); }
+
+/* plan editor */
+.row2 { display: flex; gap: 8px; }
+.row2 .btn { flex: 1; }
+.pe-item { display: flex; align-items: center; gap: 2px; padding: 8px 6px 8px 14px; border-bottom: 1px solid var(--line); }
+.pe-item:last-child { border-bottom: 0; }
+.pe-t { flex: 1; min-width: 0; }
+.pe-t .t { font-weight: 600; }
+.pe-t .f { color: var(--muted); font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.plan-edit { padding-bottom: 90px; }
+select.sel { font: inherit; font-size: 16px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 11px 12px; width: 100%; }

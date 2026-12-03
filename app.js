@@ -188,7 +188,8 @@ async function journalNote(name, id, what) {
     } catch (e) {
       if (e.status !== 404) return;
     }
-    j.songs[name + ".vbm/" + id] = { ...who(), at: new Date().toISOString(), what };
+    const e = { ...who(), at: new Date().toISOString(), what };
+    if (name === null) j.plan = e; else j.songs[name + ".vbm/" + id] = e;
     try {
       await gh("/contents/" + ghPath(path), { method: "PUT", body: { message: `${whoLabel(who())}: журнал`, content: b64(JSON.stringify(j, null, 1) + "\n"), ...(sha ? { sha } : {}) } });
       return;
@@ -604,7 +605,9 @@ async function screenPlan() {
     if (isNetErr(e) && (xml = await cacheGet("plan"))) { setOffline(true); from = store.get("planFrom", ""); }
     else return errorView(e, screenPlan);
   }
-  setBar("План служіння", from || "з комп'ютерів церкви");
+  setBar("План служіння", from || "з комп'ютерів церкви",
+    { actions: cfg().readOnly ? "" : `<button class="ibtn" id="planEdit" title="Редагувати план">${icons.edit}</button>` });
+  if ($("#planEdit")) $("#planEdit").onclick = () => (location.hash = "#/plan/edit");
   const doc = new DOMParser().parseFromString(xml, "application/xml");
   const part = (name) => [...doc.querySelectorAll(`Journal[Name="${name}"] > Item`)];
   const songs = part("Songs"), bible = part("Bible"), texts = part("Text");
@@ -621,6 +624,204 @@ async function screenPlan() {
   view.querySelectorAll("[data-song]").forEach((el) => (el.onclick = () => (location.hash = "#/plan/s/" + el.dataset.song)));
 }
 let planSongs = [];
+
+/* ---------------------------------------------------------------- plan editor
+ * The plan is VisioBible's own format, in the portable form the computers
+ * share (songs named by songbook file and song ID). The computers merge it
+ * item by item when they take it («Отримати»). */
+
+const planParts = [["Songs", "Пісні"], ["Text", "Тексти"], ["Bible", "Біблія"]];
+let planEdit = null; // {doc, sha, orig, dirty}
+
+function parsePlan(text) {
+  const doc = { journals: [] };
+  const ls = (text || "").replace(/\r\n/g, "\n").split("\n");
+  while (ls.length && !ls[ls.length - 1].trim()) ls.pop();
+  let cur = null;
+  for (let i = 1; i < ls.length - 1; i++) {
+    const l = ls[i], t = l.trim();
+    const m = t.match(/^<Journal Name="([^"]*)"/);
+    if (m) { doc.journals.push({ name: m[1], items: [] }); cur = t.endsWith("/>") ? null : doc.journals[doc.journals.length - 1]; continue; }
+    if (t === "</Journal>") { cur = null; continue; }
+    if (/^<Item\b/.test(t) && cur) {
+      const item = [l];
+      if (!t.endsWith("/>")) while (++i < ls.length - 1) { item.push(ls[i]); if (ls[i].trim() === "</Item>") break; }
+      cur.items.push(item.join("\r\n"));
+    }
+  }
+  for (const n of ["Bible", "Text", "Songs"]) if (!doc.journals.some((j) => j.name === n)) doc.journals.push({ name: n, items: [] });
+  return doc;
+}
+function planText(doc) {
+  let s = "<VisioBibleJournal>\r\n";
+  for (const j of doc.journals) {
+    s += `  <Journal Name="${j.name}">\r\n`;
+    for (const it of j.items) s += it + "\r\n";
+    s += "  </Journal>\r\n";
+  }
+  return s + "</VisioBibleJournal>\r\n";
+}
+function xattr(item, name) {
+  const m = item.match(new RegExp(" " + name + '="([^"]*)"'));
+  if (!m) return "";
+  const t = document.createElement("textarea");
+  t.innerHTML = m[1];
+  return t.value;
+}
+const xesc = (v) => String(v ?? "").replace(/\r/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/\n/g, "&#xA;");
+function textItem(title, text) {
+  const ref = title.trim() ? title.trim() + " " : "";
+  const quote = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean).join(" | ");
+  return `    <Item Caption="${xesc(ref + "- " + quote)}" Reference="${xesc(ref)}" Quote="${xesc(quote)}" Class="-1"/>`;
+}
+function songItem(file, book, song) {
+  const c = (song.chunks || [])[0] || { name: "", text: "" };
+  return `    <Item TextModuleName="${xesc(book.shortName || book.title)}" SongName="${xesc(song.title)}" SongChunkName="${xesc(c.name)}" SongChunkText="${xesc(c.text)}" Module="${xesc("vs:" + file)}" Group="0" Song="${xesc("vs:id:" + song.id)}" Chunk="0" QuoteFont="" QuoteCharSet="512" IDLog=""/>`;
+}
+function planLabel(j, it) {
+  if (j === "Songs") return [xattr(it, "SongName"), xattr(it, "TextModuleName")];
+  if (j === "Text") return [xattr(it, "Reference").replace(/:\s*$/, "").trim() || "Текст", xattr(it, "Quote").replace(/ \| /g, " · ")];
+  return [xattr(it, "Caption").split("- ")[0] || "Біблія", xattr(it, "Quote")];
+}
+// «+2, −1, порядок»
+function planSummary(a, b) {
+  let add = 0, rem = 0, moved = false;
+  for (const ja of a.journals.concat(b.journals.filter((x) => !a.journals.some((y) => y.name === x.name)))) {
+    const ia = (a.journals.find((x) => x.name === ja.name) || { items: [] }).items;
+    const ib = (b.journals.find((x) => x.name === ja.name) || { items: [] }).items;
+    const key = (l) => { const n = {}; return l.map((x) => (n[x] = (n[x] || 0) + 1) + "\0" + x); };
+    const ka = key(ia), kb = key(ib), sa = new Set(ka), sb = new Set(kb);
+    add += kb.filter((k) => !sa.has(k)).length; rem += ka.filter((k) => !sb.has(k)).length;
+    if (ka.filter((k) => sb.has(k)).join("\x01") !== kb.filter((k) => sa.has(k)).join("\x01")) moved = true;
+  }
+  return [add && "+" + add, rem && "−" + rem, moved && "порядок"].filter(Boolean).join(", ");
+}
+
+async function screenPlanEdit() {
+  setTab("plan");
+  document.body.classList.add("editing");
+  if (!planEdit) {
+    spinner();
+    try {
+      let text = "", sha = "";
+      try {
+        const f = await gh("/contents/plan/PlanDef.xml");
+        sha = f.sha;
+        const bin = atob((f.content || "").replace(/\s/g, ""));
+        text = new TextDecoder().decode(Uint8Array.from(bin, (c) => c.charCodeAt(0)));
+      } catch (e) { if (e.status !== 404) throw e; }
+      planEdit = { doc: parsePlan(text), orig: parsePlan(text), sha, dirty: false };
+    } catch (e) { return errorView(e, screenPlanEdit); }
+  }
+  renderPlanEdit();
+}
+function renderPlanEdit() {
+  const pe = planEdit;
+  setBar("Редагування плану", pe.dirty ? "є незбережені зміни" : "", { back: leavePlanEdit });
+  view.innerHTML = `<div class="form plan-edit">
+    <div class="row2"><button class="btn" id="peSong">${icons.plus}Пісня</button><button class="btn" id="peText">${icons.plus}Текст</button></div>
+    ${planParts.map(([name, title]) => {
+      const j = pe.doc.journals.find((x) => x.name === name);
+      const rows = j.items.map((it, i) => {
+        const [a, b] = planLabel(name, it);
+        return `<div class="pe-item" data-j="${name}" data-i="${i}"><div class="pe-t"><div class="t">${esc(a)}</div>${b ? `<div class="f">${esc(b)}</div>` : ""}</div>
+          ${name === "Text" ? `<button class="ibtn" data-a="edit">${icons.edit}</button>` : ""}
+          <button class="ibtn" data-a="up" ${i === 0 ? "disabled" : ""}>${icons.up}</button><button class="ibtn" data-a="down" ${i === j.items.length - 1 ? "disabled" : ""}>${icons.down}</button>
+          <button class="ibtn" data-a="del">${icons.del}</button></div>`;
+      }).join("");
+      const empty = name === "Bible" ? "Місця з Біблії додаються у VisioBible." : "Порожньо.";
+      return `<div class="section-title" style="margin-left:4px">${title}</div><div class="plan-box" style="margin:0">${rows || `<p class="hint" style="padding:10px 14px;margin:0">${empty}</p>`}</div>`;
+    }).join("")}
+  </div>
+  <div class="editbar"><button class="btn" id="peCancel">Скасувати</button><button class="btn primary" id="peSave" ${pe.dirty ? "" : "disabled"}>Зберегти</button></div>`;
+  view.querySelectorAll(".pe-item button").forEach((b) => (b.onclick = () => {
+    const row = b.closest(".pe-item");
+    const j = pe.doc.journals.find((x) => x.name === row.dataset.j), i = +row.dataset.i;
+    if (b.dataset.a === "edit") return planTextForm(i);
+    if (b.dataset.a === "up") [j.items[i - 1], j.items[i]] = [j.items[i], j.items[i - 1]];
+    if (b.dataset.a === "down") [j.items[i + 1], j.items[i]] = [j.items[i], j.items[i + 1]];
+    if (b.dataset.a === "del") j.items.splice(i, 1);
+    pe.dirty = true;
+    renderPlanEdit();
+  }));
+  $("#peText").onclick = () => planTextForm(-1);
+  $("#peSong").onclick = () => planSongPicker();
+  $("#peCancel").onclick = leavePlanEdit;
+  $("#peSave").onclick = savePlanEdit;
+}
+async function leavePlanEdit() {
+  if (planEdit && planEdit.dirty && !(await ask("Вийти без збереження?", "Зміни в плані буде втрачено.", "Вийти", true))) return;
+  planEdit = null;
+  document.body.classList.remove("editing");
+  location.hash = "#/plan";
+}
+function planTextForm(i) {
+  const j = planEdit.doc.journals.find((x) => x.name === "Text");
+  const it = i >= 0 ? j.items[i] : "";
+  setBar(i >= 0 ? "Змінити текст" : "Новий текст", "", { back: renderPlanEdit });
+  view.innerHTML = `<div class="form">
+    <label class="f">Заголовок<input id="ptT" value="${esc(it ? xattr(it, "Reference").trim() : "")}" placeholder="Наприклад: Оголошення"></label>
+    <label class="f">Текст (кожен рядок окремо)<textarea id="ptX" rows="7">${esc(it ? xattr(it, "Quote").split(" | ").join("\n") : "")}</textarea></label>
+  </div>
+  <div class="editbar"><button class="btn" id="ptC">Скасувати</button><button class="btn primary" id="ptO">${i >= 0 ? "Готово" : "Додати"}</button></div>`;
+  $("#ptC").onclick = renderPlanEdit;
+  $("#ptO").onclick = () => {
+    const x = $("#ptX").value.trim();
+    if (!x) { toast("Введіть текст", "err"); return; }
+    const item = textItem($("#ptT").value, x);
+    if (i >= 0) j.items[i] = item; else j.items.push(item);
+    planEdit.dirty = true;
+    renderPlanEdit();
+  };
+}
+async function planSongPicker() {
+  const list = store.get("books", []);
+  if (!list.length) { toast("Немає пісенників", "err"); return; }
+  setBar("Додати пісню", "", { back: renderPlanEdit });
+  let cur = list[0].name, songs = [], book = null;
+  view.innerHTML = `<div class="form"><label class="f">Пісенник<select id="psB" class="sel">${list.map((b) => `<option value="${esc(b.name)}">${esc((store.get("bookMeta", {})[b.name] || {}).title || b.name)}</option>`).join("")}</select></label>
+    <input id="psQ" placeholder="Назва, рядок або номер" type="search"></div><ul class="list" id="psL"></ul>`;
+  const show = () => {
+    const q = norm($("#psQ").value.trim());
+    const items = songs.map((s, k) => ({ s, n: k + 1 })).filter(({ s, n }) => !q || norm(s.title).includes(q) || String(n) === q || (s.chunks || []).some((c) => norm(c.text).includes(q))).slice(0, 200);
+    $("#psL").innerHTML = items.map(({ s, n }) => `<li data-id="${esc(s.id)}"><span class="n">${n}</span><span class="txt"><div class="t">${esc(s.title)}</div><div class="f">${esc(firstLine(s))}</div></span>${icons.plus}</li>`).join("") || '<li class="hint">Нічого не знайдено</li>';
+  };
+  const load = async () => {
+    cur = $("#psB").value;
+    $("#psL").innerHTML = '<li class="hint">Завантаження…</li>';
+    try { book = (await getBook(cur)).book; songs = book.songs; } catch (e) { toast(e.message, "err"); songs = []; }
+    show();
+  };
+  $("#psB").onchange = load;
+  $("#psQ").oninput = show;
+  $("#psL").onclick = (e) => {
+    const li = e.target.closest("li[data-id]");
+    if (!li) return;
+    const s = songs.find((x) => x.id === li.dataset.id);
+    planEdit.doc.journals.find((x) => x.name === "Songs").items.push(songItem(cur + ".vbm", book, s));
+    planEdit.dirty = true;
+    toast("Додано: " + s.title, "ok");
+    renderPlanEdit();
+  };
+  await load();
+}
+async function savePlanEdit() {
+  const pe = planEdit, b = $("#peSave");
+  b.disabled = true; b.textContent = "Зберігаю…";
+  const text = planText(pe.doc), sum = planSummary(pe.orig, pe.doc);
+  try {
+    await gh("/contents/plan/PlanDef.xml", { method: "PUT", body: { message: `${whoLabel(who())}: план служіння (${sum})`, content: b64(text), ...(pe.sha ? { sha: pe.sha } : {}) } });
+    journalNote(null, null, sum);
+    planEdit = null;
+    document.body.classList.remove("editing");
+    toast("План збережено. На комп'ютерах він з'явиться після «Отримати».", "ok");
+    location.hash = "#/plan";
+  } catch (e) {
+    if (e.status === 409 || e.status === 422) toast("План щойно змінили на іншому пристрої — відкрийте редагування знову", "err");
+    else toast(e.message, "err");
+    b.disabled = false; b.textContent = "Зберегти";
+  }
+}
 
 async function openPlanSong(it) {
   const title = it.getAttribute("SongName") || "";
@@ -732,6 +933,8 @@ document.body.classList.toggle("wide", isWide());
 async function route() {
   const h = location.hash.replace(/^#/, "") || "/";
   if (!h.match(/\/edit$|\/new$/)) document.body.classList.remove("editing");
+  // without a token only the settings work: the other menu items are grey
+  document.body.classList.toggle("no-token", !cfg().token);
   if (!cfg().token && h !== "/settings") { location.replace("#/settings"); return; }
   let m;
   try {
@@ -751,6 +954,7 @@ async function route() {
     renderSide();
     if (h === "/settings") return screenSettings();
     if (h === "/plan") return await screenPlan();
+    if (h === "/plan/edit") return cfg().readOnly ? (location.hash = "#/plan") : await screenPlanEdit();
     if ((m = h.match(/^\/plan\/s\/(\d+)$/))) {
       if (!planSongs[+m[1]]) await screenPlan();
       return planSongs[+m[1]] ? await openPlanSong(planSongs[+m[1]]) : (location.hash = "#/plan");
